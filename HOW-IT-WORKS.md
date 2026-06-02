@@ -4,15 +4,14 @@ A deeper look at the architecture — useful if you want to understand what's ru
 
 ---
 
-## The three-layer architecture
+## The two-layer architecture
 
 ```
-Layer 1: post-commit hook      — triggers on every git commit
-Layer 2: annotate.py           — calls Claude API and formats the annotation
-Layer 3: .brain/ files         — accumulate context across the project's lifetime
+Layer 1: post-commit hook   — triggers on every git commit, calls claude --bare -p
+Layer 2: .brain/ files      — accumulate context across the project's lifetime
 ```
 
-These three layers are deliberately decoupled. The hook knows nothing about Claude — it just calls a Python script. The Python script knows nothing about git — it receives a hash, a message, and a diff as arguments. The `.brain/` files know nothing about either — they're just Markdown files Claude reads.
+These two layers are deliberately decoupled. The hook handles triggering and writing; the `.brain/` files are just Markdown that Claude reads. No separate annotator script, no home-directory install, no credentials beyond the Claude Code session that's already running.
 
 ---
 
@@ -23,30 +22,17 @@ Lives at `.git/hooks/post-commit`. Git runs it automatically after every success
 What it does:
 1. Captures the commit hash, message, and diff
 2. Handles the first commit gracefully (no `HEAD~1` yet — uses `git show HEAD` instead)
-3. Guards against a missing `annotate.py` or missing `ANTHROPIC_API_KEY` — fails silently so commits are never blocked
-4. Calls `annotate.py` with the three values as arguments
-5. Appends the returned annotation to `.brain/HOOK_LOG.md`
-6. Prints `🧠 Brain updated → [hash]` to the terminal
+3. Truncates diffs larger than 8000 chars
+4. Guards against a missing `claude` CLI — fails silently so commits are never blocked
+5. Reads project context from `.brain/BRAIN.md` (first 6 lines)
+6. Fires `claude --bare -p "<prompt>"` **asynchronously** — the process is disowned so the terminal returns immediately
+7. When the annotation completes, appends it to `.brain/HOOK_LOG.md` and prints `🧠 Brain updated → [hash]`
 
 The hook lives inside `.git/` and is therefore not committed to the repo — it's local-only, like `.brain/` itself.
 
----
+**Why `--bare`?** This flag tells Claude Code to skip CLAUDE.md auto-discovery, hooks, plugins, LSP, and all session overhead. The annotation call is fast, self-contained, and doesn't inherit the project's own brain instructions — which would create a circular dependency.
 
-## annotate.py
-
-Lives at `~/.brain-hook/annotate.py` — your home directory, not inside any project. This means the same file works across every project you set up.
-
-What it does:
-1. Reads `.brain/BRAIN.md` from the current working directory to get project context (name, stack, known risk areas)
-2. Truncates very large diffs to 8000 chars to stay within reasonable token limits
-3. Calls `claude-sonnet-4-5` via the Anthropic Python SDK
-4. Returns a structured annotation in this format:
-   - **What changed:** 1-2 sentences, specific and technical
-   - **Why it matters:** impact on system behaviour or stability
-   - **Risk flags:** concrete risks introduced (auth, data integrity, performance, API contracts) — or "none"
-   - **Watch areas:** exact files/functions to check first if something breaks
-
-The script is short (around 60 lines) and straightforward to modify. If you want to change the annotation format, the model, or the token limit, edit this file.
+**Why async?** Without `&` + `disown`, the terminal would hang after every commit waiting for the Claude API response. Running in the background means commit speed is unchanged.
 
 ---
 
@@ -112,6 +98,6 @@ Claude reads this before touching any task. It knows where the landmines are, wh
 ## Security and privacy
 
 - `.brain/` is gitignored and never leaves your machine
-- `annotate.py` sends commit diffs to the Anthropic API — the same data you'd share by asking Claude to review a commit manually
+- The hook sends commit diffs to Claude via the `claude` CLI — the same data you'd share by asking Claude to review a commit manually
 - If you work on sensitive code, review the diff before committing as you normally would; the hook doesn't add any new exposure beyond what a manual Claude review would involve
-- The `ANTHROPIC_API_KEY` guard in the hook means annotation is skipped if the key isn't available in the shell environment — this also means the hook won't fire in CI/CD environments unless you explicitly set the key there (which you probably don't want)
+- In CI/CD environments, `claude` won't be on PATH and the hook will skip silently — annotation is a local developer tool, not a pipeline step

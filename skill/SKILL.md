@@ -1,11 +1,11 @@
 ---
 name: project-brain
-description: "Sets up a persistent project memory system using git hooks and Claude API annotations. Works on any coding project in any language. Creates a private .brain/ folder with HOOK_LOG.md (per-commit annotations), BRAIN.md (patterns and fragile areas), and a version rollup system. Wires a post-commit git hook so Claude annotates every commit automatically. Updates CLAUDE.md so context loads at every session start. Use whenever someone wants to give Claude persistent memory across sessions, annotate commits with AI, build a self-improving project brain, set up a BRAIN.md or HOOK_LOG.md, or make Claude remember a codebase over time. Triggers for: project brain, hook log, claude memory for my project, annotate my commits, persistent claude context, remember my project, self-improving context, project context file."
+description: "Sets up a persistent project memory system using git hooks and the claude CLI. Works on any coding project in any language. Creates a private .brain/ folder with HOOK_LOG.md (per-commit annotations), BRAIN.md (patterns and fragile areas), and a version rollup system. Wires a post-commit git hook so Claude annotates every commit automatically using claude --bare -p — no external API key required. Updates CLAUDE.md so context loads at every session start. Use whenever someone wants to give Claude persistent memory across sessions, annotate commits with AI, build a self-improving project brain, set up a BRAIN.md or HOOK_LOG.md, or make Claude remember a codebase over time. Triggers for: project brain, hook log, claude memory for my project, annotate my commits, persistent claude context, remember my project, self-improving context, project context file."
 ---
 
 # Project Brain
 
-Sets up a persistent, private memory system for **any coding project in any language**. Claude annotates every git commit automatically, building a growing knowledge base that loads at the start of every session — deep project context without re-explaining history.
+Sets up a persistent, private memory system for **any coding project in any language**. Claude annotates every git commit automatically using the `claude` CLI — no external API key or extra credentials needed. Builds a growing knowledge base that loads at the start of every session — deep project context without re-explaining history.
 
 The `.brain/` folder never gets pushed to the remote repo. It lives only in your local workspace.
 
@@ -22,11 +22,10 @@ your-project/
 │   ├── BRAIN.md                 ← distilled patterns, fragile areas, decisions
 │   └── rollup.md                ← instructions Claude follows at version release
 └── .git/hooks/
-    └── post-commit              ← fires Claude annotation on every commit
-
-~/.brain-hook/
-    └── annotate.py              ← reusable annotator — works across ALL projects
+    └── post-commit              ← calls `claude --bare -p` to annotate every commit
 ```
+
+No external API key required. The hook uses the `claude` CLI that's already authenticated as part of Claude Code. Runs asynchronously — commits are never delayed.
 
 ---
 
@@ -64,9 +63,7 @@ Fill these placeholders across all files:
 4. Write `.brain/BRAIN.md`
 5. Write `.brain/rollup.md`
 6. Write or update `CLAUDE.md` — if it exists, append brain section and preserve existing content
-7. Create `~/.brain-hook/` if it doesn't exist
-8. Write `~/.brain-hook/annotate.py`
-9. Write `.git/hooks/post-commit` then `chmod +x`
+7. Write `.git/hooks/post-commit` then `chmod +x`
 
 ---
 
@@ -79,24 +76,18 @@ ls -la .git/hooks/post-commit
 # .brain is gitignored
 git check-ignore -v .brain/
 
-# API key available
-python3 -c "import os; print('Key found' if os.getenv('ANTHROPIC_API_KEY') else 'KEY MISSING')"
-
-# anthropic SDK installed
-python3 -c "import anthropic; print('SDK ready')"
+# claude CLI is available
+claude --version
 ```
 
-**If API key is missing:**
-> Add `export ANTHROPIC_API_KEY=your-key-here` to `~/.zshrc` or `~/.bashrc`, then `source` it.
-
-**If SDK is missing:**
-> Run `pip install anthropic`
+**If `claude` is not found:**
+> The hook requires the Claude Code CLI. Install it from https://claude.ai/code and ensure it's on your PATH.
 
 ---
 
 ## Step 4 — Explain the workflow
 
-**Every commit:** Hook fires → Claude reads diff → annotation written to `HOOK_LOG.md` → terminal prints `🧠 Brain updated → [hash]`. Hook fails silently so commits are never blocked.
+**Every commit:** Hook fires asynchronously → `claude --bare -p` reads the diff → annotation written to `HOOK_LOG.md` → terminal prints `🧠 Brain updated → [hash]`. Hook fails silently so commits are never blocked or delayed.
 
 **Every new session:** CLAUDE.md instructs Claude to read both brain files before starting. Automatic — no manual loading needed.
 
@@ -106,16 +97,13 @@ python3 -c "import anthropic; print('SDK ready')"
 
 ## Step 5 — Dry run
 
-Test the annotation immediately:
+Test the annotation immediately by firing the hook against the latest commit:
 
 ```bash
-HASH=$(git rev-parse --short HEAD)
-MSG=$(git log -1 --pretty=%B)
-DIFF=$(git rev-parse HEAD~1 >/dev/null 2>&1 && git diff HEAD~1 HEAD || git show HEAD)
-python3 ~/.brain-hook/annotate.py "$HASH" "$MSG" "$DIFF"
+.git/hooks/post-commit
 ```
 
-Show the user the output so they can see the system working before their next real commit.
+Wait a moment (it runs async), then check `.brain/HOOK_LOG.md` for the new entry. Show the user the output so they can see the system working before their next real commit.
 
 ---
 
@@ -125,10 +113,11 @@ Show the user the output so they can see the system working before their next re
 |---|---|
 | No git repo | Warn: run `git init` first |
 | No commits yet | Dry run won't work; note hook handles first commit gracefully |
-| Monorepo / very active repo | Offer file-type filter in hook (e.g. only `.py` or `.ts` changes) |
+| `claude` not on PATH | Hook prints a warning and skips — install Claude Code CLI and ensure it's on PATH |
+| Monorepo / very active repo | Offer file-type filter in hook (e.g. only annotate when `.py` or `.ts` files changed) |
 | Windows (no bash) | Suggest WSL or Git Bash |
-| `python3` not found | Check for `python` alias and adjust hook accordingly |
 | Existing CLAUDE.md | Show existing content, confirm before appending |
+| GUI git client | Hook may not inherit PATH — advise committing via terminal or setting PATH in hook |
 
 ---
 

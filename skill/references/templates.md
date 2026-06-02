@@ -118,12 +118,14 @@ The `.brain/` folder is private and never pushed to the remote repo.
 #!/bin/bash
 
 # Project Brain — post-commit hook
-# Fires a Claude API annotation after every git commit
-# Fails silently so it never blocks commits
+# Uses `claude --bare -p` to annotate every commit without an external API key.
+# Runs asynchronously so it never adds latency to the commit.
+# Fails silently so it never blocks commits.
 
 COMMIT_HASH=$(git rev-parse --short HEAD)
 COMMIT_MSG=$(git log -1 --pretty=%B)
 TIMESTAMP=$(date '+%Y-%m-%d %H:%M')
+BRAIN_DIR="$(git rev-parse --show-toplevel)/.brain"
 
 # Handle first commit gracefully (no HEAD~1 yet)
 if git rev-parse HEAD~1 >/dev/null 2>&1; then
@@ -132,32 +134,52 @@ else
   DIFF=$(git show HEAD)
 fi
 
-# Guard: annotator must exist
-if [ ! -f "$HOME/.brain-hook/annotate.py" ]; then
-  echo "⚠️  ~/.brain-hook/annotate.py not found — skipping brain update"
+# Truncate very large diffs
+if [ ${#DIFF} -gt 8000 ]; then
+  DIFF="${DIFF:0:8000}
+[diff truncated]"
+fi
+
+# Guard: claude CLI must be available
+if ! command -v claude >/dev/null 2>&1; then
+  echo "⚠️  claude CLI not found — skipping brain update"
   exit 0
 fi
 
-# Guard: API key must be set
-if [ -z "$ANTHROPIC_API_KEY" ]; then
-  echo "⚠️  ANTHROPIC_API_KEY not set — skipping brain update"
-  exit 0
+# Read project context from BRAIN.md if available
+CONTEXT=""
+if [ -f "$BRAIN_DIR/BRAIN.md" ]; then
+  CONTEXT=$(head -6 "$BRAIN_DIR/BRAIN.md")
 fi
 
-# Run annotation
-ANNOTATION=$(python3 "$HOME/.brain-hook/annotate.py" \
-  "$COMMIT_HASH" "$COMMIT_MSG" "$DIFF" 2>/dev/null)
+PROMPT="You are a technical project memory system.
 
-if [ $? -ne 0 ]; then
-  echo "⚠️  Brain annotation failed for $COMMIT_HASH — commit saved, brain skipped"
-  exit 0
-fi
+Project context:
+$CONTEXT
 
-# Write to .brain/HOOK_LOG.md
-BRAIN_DIR="$(git rev-parse --show-toplevel)/.brain"
-mkdir -p "$BRAIN_DIR"
+Analyse this git commit and write a concise annotation for HOOK_LOG.md.
+Be specific and technical. Focus on what could break and where to look.
 
-cat >> "$BRAIN_DIR/HOOK_LOG.md" << EOF
+Commit: $COMMIT_HASH
+Message: $COMMIT_MSG
+
+Diff:
+$DIFF
+
+Return ONLY this structure — no preamble, no markdown fences, no extra text:
+
+**What changed:** (1-2 sentences, specific and technical)
+**Why it matters:** (impact on system behaviour or stability)
+**Risk flags:** (concrete risks introduced — auth, data integrity, performance, API contracts — or \"none\")
+**Watch areas:** (exact files/functions/systems to check first if something breaks)"
+
+# Run annotation asynchronously — fire and forget
+(
+  ANNOTATION=$(claude --bare -p "$PROMPT" 2>/dev/null)
+
+  if [ -n "$ANNOTATION" ]; then
+    mkdir -p "$BRAIN_DIR"
+    cat >> "$BRAIN_DIR/HOOK_LOG.md" << EOF
 
 ---
 [$TIMESTAMP] $COMMIT_HASH
@@ -165,98 +187,14 @@ $COMMIT_MSG
 
 $ANNOTATION
 EOF
+    echo "🧠 Brain updated → $COMMIT_HASH"
+  fi
+) &
 
-echo "🧠 Brain updated → $COMMIT_HASH"
+disown
+exit 0
 ```
 
 ---
 
-## `~/.brain-hook/annotate.py`
-
-This file lives in your home directory so it is reused across all projects.
-The project-specific context is injected via the system prompt at runtime.
-
-```python
-#!/usr/bin/env python3
-"""
-Project Brain — Claude commit annotator
-Reusable across all local projects.
-Install once at: ~/.brain-hook/annotate.py
-
-The post-commit hook in each project calls this file.
-Project context (name, stack, risk areas) is read from
-the project's .brain/BRAIN.md at runtime.
-"""
-
-import sys
-import os
-import anthropic
-from pathlib import Path
-
-
-def get_project_context() -> str:
-    """Read project name and risk areas from .brain/BRAIN.md if available."""
-    brain_path = Path(".brain/BRAIN.md")
-    if brain_path.exists():
-        content = brain_path.read_text()
-        # Extract the first few lines for context
-        lines = [l.strip() for l in content.splitlines() if l.strip()]
-        return "\n".join(lines[:6])
-    return "A software project."
-
-
-def annotate(commit_hash: str, commit_msg: str, diff: str) -> str:
-    client = anthropic.Anthropic()
-
-    # Truncate large diffs to stay within token limits
-    if len(diff) > 8000:
-        diff = diff[:8000] + "\n\n[diff truncated — showing first 8000 chars]"
-
-    project_context = get_project_context()
-
-    response = client.messages.create(
-        model="claude-sonnet-4-5",
-        max_tokens=600,
-        messages=[{
-            "role": "user",
-            "content": f"""You are a technical project memory system.
-
-Project context:
-{project_context}
-
-Analyse this git commit and write a concise annotation for HOOK_LOG.md.
-Be specific and technical. Focus on what could break and where to look.
-
-Commit: {commit_hash}
-Message: {commit_msg}
-
-Diff:
-{diff}
-
-Return ONLY this structure. No preamble, no markdown fences, no extra text:
-
-**What changed:** (1-2 sentences, specific and technical)
-**Why it matters:** (impact on system behaviour or stability)
-**Risk flags:** (concrete risks introduced — auth, data integrity, performance, API contracts — or "none")
-**Watch areas:** (exact files/functions/systems to check first if something breaks)
-"""
-        }]
-    )
-
-    return response.content[0].text
-
-
-if __name__ == "__main__":
-    if len(sys.argv) < 4:
-        print("Usage: annotate.py <hash> <message> <diff>", file=sys.stderr)
-        sys.exit(1)
-
-    result = annotate(
-        commit_hash=sys.argv[1],
-        commit_msg=sys.argv[2],
-        diff=sys.argv[3]
-    )
-    print(result)
-```
-
-**Note on context:** `annotate.py` reads project context from `.brain/BRAIN.md` automatically at runtime — no hardcoded project values needed. This makes it truly reusable across all your projects.
+**Note:** `--bare` tells Claude to skip CLAUDE.md auto-discovery, hooks, plugins, and all session overhead — making the annotation call fast and self-contained. `-p` runs non-interactively and prints the response. No API key or external credentials required beyond the Claude Code session that's already authenticated.

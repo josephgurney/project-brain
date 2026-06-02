@@ -25,10 +25,8 @@ The `.brain/` folder is gitignored and never pushed to the remote. It lives only
 
 ## Requirements
 
-- [Claude Code](https://claude.ai/code) installed
+- [Claude Code](https://claude.ai/code) installed and on your PATH
 - Git repo (or `git init` one)
-- Anthropic API key (`ANTHROPIC_API_KEY` set in your shell)
-- Python 3 with the `anthropic` SDK (`pip install anthropic`)
 
 ---
 
@@ -71,22 +69,19 @@ your-project/
 │   ├── BRAIN.md                 ← distilled patterns, fragile areas, decisions
 │   └── rollup.md                ← instructions Claude follows at version release
 └── .git/hooks/
-    └── post-commit              ← fires Claude annotation on every commit
-
-~/.brain-hook/
-    └── annotate.py              ← reusable annotator — works across ALL your projects
+    └── post-commit              ← calls `claude --bare -p` to annotate every commit
 ```
 
-The annotator lives in your home directory so it's shared across every project you set up.
+That's it — nothing installed globally, no home-directory files, no external credentials.
 
 ---
 
 ## The workflow
 
 **Every commit:**
-Hook fires → Claude reads the diff → annotation written to `HOOK_LOG.md` → terminal prints `🧠 Brain updated → [hash]`
+Hook fires asynchronously → `claude --bare -p` reads the diff → annotation written to `HOOK_LOG.md` → terminal prints `🧠 Brain updated → [hash]`
 
-The hook fails silently so commits are never blocked.
+The hook runs in the background so commits are never delayed. It fails silently so commits are never blocked.
 
 **Every new session:**
 `CLAUDE.md` instructs Claude to read both brain files before starting any task. No manual loading needed.
@@ -130,12 +125,12 @@ Then it stamps `HOOK_LOG.md` with a version boundary so the next rollup only rea
 
 | Situation | What happens |
 |---|---|
-| No API key set | Hook prints a warning and skips — commit still succeeds |
-| `annotate.py` missing | Hook prints a warning and skips |
+| `claude` not on PATH | Hook prints a warning and skips — commit still succeeds |
 | First commit (no HEAD~1) | Hook uses `git show HEAD` instead |
 | Very large diff | Diff is truncated to 8000 chars before sending |
 | Monorepo / very active repo | Claude can add a file-type filter to the hook |
 | Windows | Use WSL or Git Bash |
+| GUI git client | Hook may not inherit PATH — commit via terminal, or set PATH explicitly in the hook |
 | Existing `CLAUDE.md` | Claude appends the brain section and preserves your existing content |
 
 ---
