@@ -117,15 +117,17 @@ The `.brain/` folder is private and never pushed to the remote repo.
 ```bash
 #!/bin/bash
 
-# Project Brain — post-commit hook
+# Project Brain — post-commit hook v2
 # Uses `claude --bare -p` to annotate every commit without an external API key.
 # Runs asynchronously so it never adds latency to the commit.
+# Uses mkdir-based locking to prevent concurrent writes corrupting HOOK_LOG.md.
 # Fails silently so it never blocks commits.
 
 COMMIT_HASH=$(git rev-parse --short HEAD)
 COMMIT_MSG=$(git log -1 --pretty=%B)
 TIMESTAMP=$(date '+%Y-%m-%d %H:%M')
 BRAIN_DIR="$(git rev-parse --show-toplevel)/.brain"
+LOCKDIR="$BRAIN_DIR/.lock"
 
 # Handle first commit gracefully (no HEAD~1 yet)
 if git rev-parse HEAD~1 >/dev/null 2>&1; then
@@ -179,7 +181,10 @@ Return ONLY this structure — no preamble, no markdown fences, no extra text:
 
   if [ -n "$ANNOTATION" ]; then
     mkdir -p "$BRAIN_DIR"
-    cat >> "$BRAIN_DIR/HOOK_LOG.md" << EOF
+
+    # Write annotation to a temp file named by commit hash (unique — no collision)
+    TMPFILE="$BRAIN_DIR/.pending_$COMMIT_HASH"
+    cat > "$TMPFILE" << EOF
 
 ---
 [$TIMESTAMP] $COMMIT_HASH
@@ -187,6 +192,24 @@ $COMMIT_MSG
 
 $ANNOTATION
 EOF
+
+    # Acquire lock using mkdir (atomic on POSIX filesystems)
+    # Retry for up to 10 seconds in case another annotation is mid-write
+    WAITED=0
+    until mkdir "$LOCKDIR" 2>/dev/null; do
+      sleep 0.2
+      WAITED=$((WAITED + 1))
+      if [ $WAITED -ge 50 ]; then
+        echo "⚠️  Brain lock timeout for $COMMIT_HASH — annotation saved to $TMPFILE"
+        exit 0
+      fi
+    done
+
+    # Append and clean up
+    cat "$TMPFILE" >> "$BRAIN_DIR/HOOK_LOG.md"
+    rm -f "$TMPFILE"
+    rmdir "$LOCKDIR"
+
     echo "🧠 Brain updated → $COMMIT_HASH"
   fi
 ) &

@@ -26,7 +26,12 @@ What it does:
 4. Guards against a missing `claude` CLI — fails silently so commits are never blocked
 5. Reads project context from `.brain/BRAIN.md` (first 6 lines)
 6. Fires `claude --bare -p "<prompt>"` **asynchronously** — the process is disowned so the terminal returns immediately
-7. When the annotation completes, appends it to `.brain/HOOK_LOG.md` and prints `🧠 Brain updated → [hash]`
+7. When the annotation completes, writes it to a uniquely named temp file (`.brain/.pending_<hash>`)
+8. Acquires a `mkdir`-based lock on `.brain/.lock` — atomic on POSIX filesystems, safe for concurrent commits
+9. Appends the temp file to `HOOK_LOG.md`, deletes the temp file, releases the lock
+10. Prints `🧠 Brain updated → [hash]`
+
+**Why temp file + lock?** Running async means two quick commits can produce two annotation processes in parallel. Without locking, both would append to `HOOK_LOG.md` simultaneously, interleaving their writes and corrupting entries. The temp file ensures each annotation is complete before it touches the log. The `mkdir` lock ensures only one process appends at a time. If the lock can't be acquired within 10 seconds, the annotation is left as a `.pending_<hash>` file rather than lost.
 
 The hook lives inside `.git/` and is therefore not committed to the repo — it's local-only, like `.brain/` itself.
 

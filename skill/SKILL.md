@@ -63,7 +63,10 @@ Fill these placeholders across all files:
 4. Write `.brain/BRAIN.md`
 5. Write `.brain/rollup.md`
 6. Write or update `CLAUDE.md` — if it exists, append brain section and preserve existing content
-7. Write `.git/hooks/post-commit` then `chmod +x`
+7. Check `.git/hooks/post-commit`:
+   - If it doesn't exist → write it and `chmod +x`
+   - If it exists and contains `# Project Brain — post-commit hook v2` → it's current, skip
+   - If it exists but has an older version comment or no version comment → show the user the existing hook, confirm before overwriting, then write and `chmod +x`
 
 ---
 
