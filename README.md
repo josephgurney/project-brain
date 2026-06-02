@@ -17,9 +17,9 @@ Every time you commit, Claude reads the diff and writes a structured annotation 
 └── rollup.md     ← instructions Claude follows at version release
 ```
 
-At the start of every new session, Claude reads both files and confirms it's loaded — no re-explaining history, no starting from scratch.
+At the start of every session, Claude runs a health check, reads both brain files, and confirms what it knows before touching any task — no re-explaining history.
 
-The `.brain/` folder is gitignored and never pushed to the remote. It lives only on your machine.
+The `.brain/` folder is gitignored and never pushed. The hook source lives in `.brain-hook/` — committed to the repo — so it survives clones and updates automatically on `git pull`.
 
 ---
 
@@ -27,6 +27,8 @@ The `.brain/` folder is gitignored and never pushed to the remote. It lives only
 
 - [Claude Code](https://claude.ai/code) installed and on your PATH
 - Git repo (or `git init` one)
+
+No API key. No Python. No external dependencies.
 
 ---
 
@@ -37,18 +39,12 @@ The `.brain/` folder is gitignored and never pushed to the remote. It lives only
 Copy the `skill/` folder into your Claude Code skills directory:
 
 ```bash
-# Find your skills directory
-ls ~/.claude/skills/
-
-# Copy the skill
 cp -r skill/project-brain ~/.claude/skills/
 ```
 
-Or if you're using a project-level skills directory, copy it there instead.
+### 2. Set up the brain
 
-### 2. Use the skill
-
-Open Claude Code inside your project and type:
+Open Claude Code in your project:
 
 ```
 /project-brain
@@ -56,23 +52,37 @@ Open Claude Code inside your project and type:
 
 Claude will ask a few questions about your project (name, stack, key risk areas) and set everything up — or infer sensible defaults if you say "just set it up".
 
+### 3. After cloning on a new machine
+
+The hook source is committed, but the symlink needs to be rewired:
+
+```bash
+./install-brain.sh
+```
+
+That's the only step. Takes two seconds.
+
 ---
 
 ## What gets created
 
 ```
 your-project/
-├── CLAUDE.md                    ← updated to auto-load brain on session start
-├── .gitignore                   ← .brain/ entry added
-├── .brain/
-│   ├── HOOK_LOG.md              ← per-commit Claude annotations (versioned)
-│   ├── BRAIN.md                 ← distilled patterns, fragile areas, decisions
-│   └── rollup.md                ← instructions Claude follows at version release
+├── CLAUDE.md                      ← updated to run brain-status at session start
+├── .gitignore                     ← .brain/ entry added
+├── install-brain.sh               ← run after cloning to wire up hooks
+├── .brain-hook/                   ← committed — hook source and tooling
+│   ├── post-commit                ← annotation hook logic
+│   ├── pre-push                   ← prevents .brain/ being pushed accidentally
+│   └── brain-status.sh            ← health checker and recovery tool
+├── .brain/                        ← gitignored — private local data
+│   ├── HOOK_LOG.md
+│   ├── BRAIN.md
+│   └── rollup.md
 └── .git/hooks/
-    └── post-commit              ← calls `claude --bare -p` to annotate every commit
+    ├── post-commit                ← symlink → ../../.brain-hook/post-commit
+    └── pre-push                   ← symlink → ../../.brain-hook/pre-push
 ```
-
-That's it — nothing installed globally, no home-directory files, no external credentials.
 
 ---
 
@@ -81,13 +91,46 @@ That's it — nothing installed globally, no home-directory files, no external c
 **Every commit:**
 Hook fires asynchronously → `claude --bare -p` reads the diff → annotation written to `HOOK_LOG.md` → terminal prints `🧠 Brain updated → [hash]`
 
-The hook runs in the background so commits are never delayed. It fails silently so commits are never blocked.
+Commits are never delayed — the annotation runs in the background.
 
 **Every new session:**
-`CLAUDE.md` instructs Claude to read both brain files before starting any task. No manual loading needed.
+Claude runs `brain-status.sh` first. It reports hook health, log freshness, rollup status, and any pending files. Then Claude reads both brain files before starting any task.
 
 **At each version release:**
-Tell Claude `run the brain rollup` — it reads `HOOK_LOG.md` since the last version marker, updates `BRAIN.md` with patterns and decisions, and writes a chapter boundary.
+Tell Claude `run the brain rollup` — it reads `HOOK_LOG.md` since the last version marker, updates `BRAIN.md` with dated patterns and decisions, and writes a chapter boundary.
+
+**On a new machine after cloning:**
+Run `./install-brain.sh`. Done.
+
+---
+
+## Brain status
+
+Check brain health at any time:
+
+```bash
+.brain-hook/brain-status.sh
+```
+
+Output:
+
+```
+🧠 Project Brain Status
+───────────────────────
+✅ Hook installed (v2)
+✅ claude CLI available
+✅ HOOK_LOG.md updated recently (2025-11-19)
+✅ Last rollup: v0.1.0 RELEASED 2025-11-13 — rollup complete
+   6 commit(s) since last rollup
+───────────────────────
+✅ Brain healthy
+```
+
+If pending annotations are stuck (e.g. after a lock timeout):
+
+```bash
+.brain-hook/brain-status.sh --recover
+```
 
 ---
 
@@ -97,27 +140,22 @@ After a commit, Claude writes something like this to `HOOK_LOG.md`:
 
 ```
 ---
-[2025-11-14 09:32] a3f91bc
-fix: rate limit handling on orders endpoint
+[2025-11-19 14:52] 2f8c01d
+fix: timing-safe HMAC comparison
 
-**What changed:** Added exponential backoff to the orders API client with a 3-retry cap and jitter.
-**Why it matters:** Previously a 429 would propagate as an unhandled exception, crashing the sync job.
-**Risk flags:** Retry logic introduces up to 30s additional latency on failure paths — monitor job timeout settings.
-**Watch areas:** src/api/orders.py → fetch_orders(), config/retry.py
+**What changed:** Replaced == with hmac.compare_digest() in validate_signature().
+Added startup check for SHOPIFY_WEBHOOK_SECRET with a clear error on missing env var.
+**Why it matters:** Closes a timing attack vector on the webhook validation path.
+Startup check prevents silent failures when the secret is not set.
+**Risk flags:** None introduced. Previous risk flag resolved.
+**Watch areas:** src/webhooks/receiver.py → validate_signature()
 ```
 
 ---
 
 ## Version rollup
 
-When you cut a release, tell Claude `run the brain rollup`. It reads everything since the last marker and updates `BRAIN.md` with:
-
-- Patterns noticed (files touched repeatedly, recurring fix types)
-- Fragile areas (anything flagged in HOOK_LOG more than once)
-- Decisions made and why
-- Carry-forwards (specific, actionable debt)
-
-Then it stamps `HOOK_LOG.md` with a version boundary so the next rollup only reads new commits.
+When you cut a release, tell Claude `run the brain rollup`. It reads everything since the last marker, updates `BRAIN.md` with a dated version section, and stamps `HOOK_LOG.md` with a boundary so the next rollup only reads new commits.
 
 ---
 
@@ -125,13 +163,15 @@ Then it stamps `HOOK_LOG.md` with a version boundary so the next rollup only rea
 
 | Situation | What happens |
 |---|---|
-| `claude` not on PATH | Hook prints a warning and skips — commit still succeeds |
-| First commit (no HEAD~1) | Hook uses `git show HEAD` instead |
-| Very large diff | Diff is truncated to 8000 chars before sending |
-| Monorepo / very active repo | Claude can add a file-type filter to the hook |
+| Hook missing after clone | `brain-status` flags it; run `./install-brain.sh` |
+| `claude` not on PATH | Hook prints a warning and skips; `brain-status` flags it as an issue |
+| GUI git client | Hook may not inherit PATH — commit via terminal instead |
+| Concurrent rapid commits | Temp file + `mkdir` lock prevents write corruption |
+| Lock file orphaned | `brain-status` detects stale locks (>60s) and cleans them automatically |
+| Pending annotations stuck | `brain-status.sh --recover` appends them |
+| `.brain/` accidentally staged | `pre-push` hook blocks the push and explains how to fix it |
+| Hook is outdated | `brain-status` detects old version and prompts to upgrade |
 | Windows | Use WSL or Git Bash |
-| GUI git client | Hook may not inherit PATH — commit via terminal, or set PATH explicitly in the hook |
-| Existing `CLAUDE.md` | Claude appends the brain section and preserves your existing content |
 
 ---
 

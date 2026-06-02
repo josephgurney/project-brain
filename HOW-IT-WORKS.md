@@ -7,102 +7,156 @@ A deeper look at the architecture — useful if you want to understand what's ru
 ## The two-layer architecture
 
 ```
-Layer 1: post-commit hook   — triggers on every git commit, calls claude --bare -p
-Layer 2: .brain/ files      — accumulate context across the project's lifetime
+Layer 1: .brain-hook/ scripts   — committed source; git hooks symlink here
+Layer 2: .brain/ files          — private, gitignored; accumulate context over time
 ```
 
-These two layers are deliberately decoupled. The hook handles triggering and writing; the `.brain/` files are just Markdown that Claude reads. No separate annotator script, no home-directory install, no credentials beyond the Claude Code session that's already running.
+Everything in `.brain-hook/` is versioned and shared via the repo. Everything in `.brain/` is local and private. The two layers communicate through the filesystem — nothing more complex than that.
 
 ---
 
 ## The post-commit hook
 
-Lives at `.git/hooks/post-commit`. Git runs it automatically after every successful commit.
+Lives at `.brain-hook/post-commit` (committed) with `.git/hooks/post-commit` symlinking to it. Git runs the symlink after every successful commit.
 
-What it does:
+**What it does:**
 1. Captures the commit hash, message, and diff
-2. Handles the first commit gracefully (no `HEAD~1` yet — uses `git show HEAD` instead)
-3. Truncates diffs larger than 8000 chars
-4. Guards against a missing `claude` CLI — fails silently so commits are never blocked
-5. Reads project context from `.brain/BRAIN.md` (first 6 lines)
-6. Fires `claude --bare -p "<prompt>"` **asynchronously** — the process is disowned so the terminal returns immediately
-7. When the annotation completes, writes it to a uniquely named temp file (`.brain/.pending_<hash>`)
-8. Acquires a `mkdir`-based lock on `.brain/.lock` — atomic on POSIX filesystems, safe for concurrent commits
-9. Appends the temp file to `HOOK_LOG.md`, deletes the temp file, releases the lock
+2. Handles the first commit gracefully (no `HEAD~1` — uses `git show HEAD` instead)
+3. Truncates diffs over 8000 chars
+4. Guards against a missing `claude` CLI — fails silently
+5. Reads the first 6 lines of `.brain/BRAIN.md` for project context
+6. Fires `claude --bare -p "<prompt>"` **asynchronously** — disowned so the terminal returns instantly
+7. Writes the annotation to a uniquely named temp file (`.brain/.pending_<hash>`)
+8. Acquires a `mkdir`-based lock — atomic on POSIX filesystems
+9. Appends the temp file to `HOOK_LOG.md`, removes the temp file, releases the lock
 10. Prints `🧠 Brain updated → [hash]`
 
-**Why temp file + lock?** Running async means two quick commits can produce two annotation processes in parallel. Without locking, both would append to `HOOK_LOG.md` simultaneously, interleaving their writes and corrupting entries. The temp file ensures each annotation is complete before it touches the log. The `mkdir` lock ensures only one process appends at a time. If the lock can't be acquired within 10 seconds, the annotation is left as a `.pending_<hash>` file rather than lost.
+**Why `--bare`?** Skips CLAUDE.md loading, hooks, plugins, LSP, and all session overhead. The call is fast and self-contained. Without `--bare`, Claude would load the project's own brain instructions during the annotation call — a circular dependency.
 
-The hook lives inside `.git/` and is therefore not committed to the repo — it's local-only, like `.brain/` itself.
+**Why async?** Without `&` + `disown`, every commit would hang while waiting for the API response. Running in the background means commit speed is unchanged.
 
-**Why `--bare`?** This flag tells Claude Code to skip CLAUDE.md auto-discovery, hooks, plugins, LSP, and all session overhead. The annotation call is fast, self-contained, and doesn't inherit the project's own brain instructions — which would create a circular dependency.
+**Why temp file + lock?** Two quick commits produce two concurrent annotation processes. Without locking, both append to `HOOK_LOG.md` simultaneously and interleave their writes. The temp file ensures each annotation is complete before it touches the log. The `mkdir` lock ensures only one process appends at a time. If the lock can't be acquired within 10 seconds, the annotation survives as a `.pending_<hash>` file that `brain-status --recover` can append later.
 
-**Why async?** Without `&` + `disown`, the terminal would hang after every commit waiting for the Claude API response. Running in the background means commit speed is unchanged.
+**Why symlink?** Storing the hook source in `.brain-hook/` (committed) means the hook survives clones, updates when the repo is pulled, and can be version-checked. The symlink in `.git/hooks/` points to it — one indirection, no duplication.
+
+---
+
+## brain-status.sh
+
+Runs at the start of every Claude session (via CLAUDE.md). Checks:
+
+1. **Hook** — exists, is executable, is current version (v2)
+2. **`claude` CLI** — available on PATH
+3. **HOOK_LOG.md freshness** — updated within the last 7 days; warns if not
+4. **Rollup status** — whether BRAIN.md has ever been rolled up; how many commits since the last one (suggests rollup if >50)
+5. **Orphaned files** — stale locks (auto-cleaned if >60s old), pending annotation files
+6. **Recovery** — `--recover` flag appends all pending files to HOOK_LOG.md under a lock
+
+This replaces the vague "confirm brain is loaded" instruction with something concrete. Claude reads the output and reports issues before starting any task.
+
+---
+
+## pre-push hook
+
+Lives at `.brain-hook/pre-push`, symlinked from `.git/hooks/pre-push`. Runs before every push.
+
+Checks:
+- `.brain/` is listed in `.gitignore`
+- No `.brain/` files are tracked by git (which would cause them to be pushed)
+
+If either check fails, the push is aborted with instructions for how to fix it.
+
+---
+
+## install-brain.sh
+
+Lives at the repo root. Committed. Run once after cloning on a new machine.
+
+Creates the symlinks:
+```
+.git/hooks/post-commit  →  ../../.brain-hook/post-commit
+.git/hooks/pre-push     →  ../../.brain-hook/pre-push
+```
+
+Sets `chmod +x` on all scripts and runs a quick health check (confirms `claude` is on PATH and shows its version).
 
 ---
 
 ## The .brain/ files
 
-Three files, each with a distinct role:
+**`HOOK_LOG.md`** — append-only record. Every annotation lands here. Version markers create chapter boundaries for rollups.
 
-**`HOOK_LOG.md`** — the append-only record. Every annotation lands here. Version markers (`=== v1.0.0 RELEASED [date] ===`) are written during rollups to create chapter boundaries. Think of it as the project's git log, with Claude's observations attached to each commit.
+**`BRAIN.md`** — distilled intelligence. Updated only during rollups. Each version section is dated so freshness is visible at a glance. Cumulative — new sections append below previous ones.
 
-**`BRAIN.md`** — the distilled intelligence layer. Not updated on every commit — only updated during rollups. This is what Claude reads at session start to understand the project's history. It contains patterns, fragile areas, and decisions that have accumulated over multiple commits. It's cumulative — each version's section is appended below the previous one, not overwritten.
-
-**`rollup.md`** — a standing instruction file. When you tell Claude "run the brain rollup", it reads this file and follows the steps inside. It doesn't need to be updated — it contains the process, not the content.
+**`rollup.md`** — standing instruction file. Claude reads this when told to run a rollup. Contains the process, not the content — never needs updating.
 
 ---
 
 ## How CLAUDE.md connects everything
 
-When the skill sets up a project, it appends a section to `CLAUDE.md` that instructs Claude to:
+The skill appends a section to `CLAUDE.md` that tells Claude to:
 
-1. Read `HOOK_LOG.md` at the start of every session
-2. Read `BRAIN.md` at the start of every session
-3. Briefly confirm both are loaded before starting any task
+1. Run `.brain-hook/brain-status.sh` and report the output
+2. Address any flagged issues before starting
+3. Read both brain files — status output tells it what needs attention
 
-Claude Code reads `CLAUDE.md` automatically at session start. This is the mechanism that makes the brain load without any manual action.
+Claude Code reads `CLAUDE.md` at session start. This is what makes the brain check automatic — no manual invocation needed.
 
 ---
 
-## The version rollup process
+## The version rollup
 
-Over time, `HOOK_LOG.md` grows long. The rollup process distils it.
+Over time, `HOOK_LOG.md` grows. The rollup distils it.
 
 When you cut a release and tell Claude "run the brain rollup":
 
-1. Claude reads `rollup.md` to get the process
+1. Claude reads `rollup.md` for the process
 2. It reads all `HOOK_LOG.md` entries since the last version marker
-3. It synthesises patterns, fragile areas, decisions, and carry-forwards into `BRAIN.md`
+3. It appends a dated section to `BRAIN.md` with patterns, fragile areas, decisions, and carry-forwards
 4. It appends a version marker to `HOOK_LOG.md`
 
-After a rollup, new sessions load a concise `BRAIN.md` (distilled) plus only the latest commits in `HOOK_LOG.md` (since the last version marker). The system stays fast and focused even on long-running projects.
+New sessions then load a concise `BRAIN.md` plus only the commits since the last rollup — fast and focused even on long-running projects.
 
 ---
 
 ## What Claude sees at session start
 
-After a few weeks on an active project, the context might look like:
+After a few weeks on an active project, a session might start like this:
 
 ```
-BRAIN.md:
-- v1.0.0: Orders endpoint is fragile around rate limits; DB writes are the most sensitive path
-- v1.1.0: Auth token refresh introduced in this version — watch token expiry edge cases
-- v1.2.0: Webhook validation refactored; old HMAC logic removed
+🧠 Project Brain Status
+───────────────────────
+✅ Hook installed (v2)
+✅ claude CLI available
+✅ HOOK_LOG.md updated recently (2025-11-19)
+✅ Last rollup: v0.1.0 RELEASED 2025-11-13 — rollup complete
+   6 commit(s) since last rollup
+───────────────────────
+✅ Brain healthy
+```
+
+Then Claude reads:
+
+```
+BRAIN.md (v0.1.0 — 2025-11-13):
+- Orders endpoint is fragile around rate limits
+- DB writes are unprotected against partial failure
+- Webhook HMAC comparison was timing-unsafe (fixed in 2f8c01d)
 
 HOOK_LOG.md (since last rollup):
-- a3f91bc: Added exponential backoff; risk flag on job timeout settings
-- 7c2d44e: Migrated to new auth client; Watch areas: src/auth/client.py
-- 9a1b82f: Fixed webhook signature bug; Risk: timing-sensitive HMAC comparison
+- 9c3d55e: Webhook receiver added; HMAC flag raised
+- 2f8c01d: Timing-safe HMAC fix; risk resolved
+- ... (4 more)
 ```
 
-Claude reads this before touching any task. It knows where the landmines are, what was recently changed, and what decisions were made — without you having to explain any of it.
+It knows where the landmines are, what was recently changed, and what decisions were made — without you explaining any of it.
 
 ---
 
 ## Security and privacy
 
-- `.brain/` is gitignored and never leaves your machine
+- `.brain/` is gitignored and the `pre-push` hook blocks it from ever being pushed accidentally
 - The hook sends commit diffs to Claude via the `claude` CLI — the same data you'd share by asking Claude to review a commit manually
-- If you work on sensitive code, review the diff before committing as you normally would; the hook doesn't add any new exposure beyond what a manual Claude review would involve
-- In CI/CD environments, `claude` won't be on PATH and the hook will skip silently — annotation is a local developer tool, not a pipeline step
+- `--bare` means the annotation call never reads local config, keychain, or CLAUDE.md
+- In CI/CD environments, `claude` won't be on PATH and the hook skips silently — annotation is a local developer tool, not a pipeline step
+- The version stamp in the hook header (`installed with claude vX.X.X`) gives a reference point if `--bare` behaviour changes in a future Claude Code release

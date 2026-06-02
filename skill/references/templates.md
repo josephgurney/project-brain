@@ -32,6 +32,7 @@ Claude reads this at the start of every session to understand the project's hist
 
 Project: {{PROJECT_DESCRIPTION}}
 Stack: {{STACK}}
+Brain initialised: {{DATE}}
 
 ---
 
@@ -62,7 +63,9 @@ Run at every version release. Tell Claude: "run the brain rollup" or "follow rol
 1. Read all HOOK_LOG.md entries since the last version marker
    (from the beginning if this is the first release)
 
-2. Update BRAIN.md with these sections for this version:
+2. Update BRAIN.md — append a new version section with:
+
+   **Version:** vX.X.X — [YYYY-MM-DD]
 
    **Patterns noticed this version**
    Files or functions touched repeatedly; recurring fix types; modules that keep changing
@@ -85,7 +88,8 @@ Run at every version release. Tell Claude: "run the brain rollup" or "follow rol
 - If a fragile area was flagged multiple times, make it prominent in BRAIN.md
 - Carry-forwards must be actionable ("add rate limit backoff to orders endpoint")
   not vague ("improve error handling")
-- Keep BRAIN.md cumulative — don't overwrite previous versions, append below them
+- Keep BRAIN.md cumulative — append each version below the previous, never overwrite
+- Always include the date on each version section so freshness is visible at a glance
 ```
 
 ---
@@ -98,13 +102,13 @@ If CLAUDE.md already exists, append this block. If it doesn't, create the file w
 ## Project Brain
 
 At the start of every session:
-1. Read `.brain/HOOK_LOG.md` — recent change history, risk flags, watch areas
-2. Read `.brain/BRAIN.md` — known patterns, fragile areas, architectural decisions
-3. Briefly confirm both are loaded before starting any task
+1. Run `.brain-hook/brain-status.sh` and report the summary to the user
+2. If the status shows issues (missing hook, stale log, pending files), address them before starting any task
+3. Read `.brain/HOOK_LOG.md` and `.brain/BRAIN.md` — the status output will tell you what needs attention
 
 At version release:
 - Follow `.brain/rollup.md`
-- Update BRAIN.md with this version's patterns, fragile areas, and decisions
+- Update BRAIN.md with this version's patterns, fragile areas, and decisions — always include the date
 - Append a version marker to HOOK_LOG.md
 
 The `.brain/` folder is private and never pushed to the remote repo.
@@ -112,15 +116,18 @@ The `.brain/` folder is private and never pushed to the remote repo.
 
 ---
 
-## `.git/hooks/post-commit`
+## `.brain-hook/post-commit`
+
+This file is committed to the repo. `.git/hooks/post-commit` is a symlink to it.
+Both the symlink and this source file are created by the install script.
 
 ```bash
 #!/bin/bash
 
-# Project Brain — post-commit hook v2
+# Project Brain — post-commit hook v2 (installed with claude {{CLAUDE_VERSION}})
 # Uses `claude --bare -p` to annotate every commit without an external API key.
 # Runs asynchronously so it never adds latency to the commit.
-# Uses mkdir-based locking to prevent concurrent writes corrupting HOOK_LOG.md.
+# Uses temp file + mkdir lock to prevent concurrent write corruption.
 # Fails silently so it never blocks commits.
 
 COMMIT_HASH=$(git rev-parse --short HEAD)
@@ -182,7 +189,7 @@ Return ONLY this structure — no preamble, no markdown fences, no extra text:
   if [ -n "$ANNOTATION" ]; then
     mkdir -p "$BRAIN_DIR"
 
-    # Write annotation to a temp file named by commit hash (unique — no collision)
+    # Write to a uniquely named temp file — no collision between concurrent commits
     TMPFILE="$BRAIN_DIR/.pending_$COMMIT_HASH"
     cat > "$TMPFILE" << EOF
 
@@ -193,8 +200,14 @@ $COMMIT_MSG
 $ANNOTATION
 EOF
 
-    # Acquire lock using mkdir (atomic on POSIX filesystems)
-    # Retry for up to 10 seconds in case another annotation is mid-write
+    # Clean up stale lock (older than 60 seconds) before trying to acquire
+    if [ -d "$LOCKDIR" ]; then
+      if find "$LOCKDIR" -maxdepth 0 -mmin +1 2>/dev/null | grep -q .; then
+        rmdir "$LOCKDIR" 2>/dev/null
+      fi
+    fi
+
+    # Acquire mkdir lock — atomic on POSIX filesystems
     WAITED=0
     until mkdir "$LOCKDIR" 2>/dev/null; do
       sleep 0.2
@@ -220,4 +233,235 @@ exit 0
 
 ---
 
-**Note:** `--bare` tells Claude to skip CLAUDE.md auto-discovery, hooks, plugins, and all session overhead — making the annotation call fast and self-contained. `-p` runs non-interactively and prints the response. No API key or external credentials required beyond the Claude Code session that's already authenticated.
+## `.brain-hook/pre-push`
+
+This file is committed to the repo. `.git/hooks/pre-push` is a symlink to it.
+
+```bash
+#!/bin/bash
+
+# Project Brain — pre-push hook
+# Prevents .brain/ from being accidentally committed and pushed.
+
+# Check .brain/ is gitignored
+if ! git check-ignore -q .brain/ 2>/dev/null; then
+  echo "⛔ .brain/ is not in .gitignore — add it before pushing"
+  exit 1
+fi
+
+# Check no .brain/ files are tracked
+if git ls-files .brain/ 2>/dev/null | grep -q .; then
+  echo "⛔ .brain/ files are tracked by git and would be pushed."
+  echo "   These files are private. Remove them from tracking with:"
+  echo "   git rm -r --cached .brain/"
+  exit 1
+fi
+
+exit 0
+```
+
+---
+
+## `.brain-hook/brain-status.sh`
+
+```bash
+#!/bin/bash
+
+# Project Brain — brain-status.sh
+# Checks brain health at session start. Run by Claude automatically via CLAUDE.md.
+# Usage:
+#   .brain-hook/brain-status.sh            — health check
+#   .brain-hook/brain-status.sh --recover  — append any pending annotations
+
+REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
+if [ -z "$REPO_ROOT" ]; then
+  echo "⛔ Not inside a git repo"
+  exit 1
+fi
+
+BRAIN_DIR="$REPO_ROOT/.brain"
+HOOK_LINK="$REPO_ROOT/.git/hooks/post-commit"
+LOCKDIR="$BRAIN_DIR/.lock"
+ISSUES=0
+WARNINGS=0
+
+echo "🧠 Project Brain Status"
+echo "───────────────────────"
+
+# 1. Hook check
+if [ ! -L "$HOOK_LINK" ] && [ ! -f "$HOOK_LINK" ]; then
+  echo "⛔ Hook missing — run ./install-brain.sh"
+  ISSUES=$((ISSUES + 1))
+elif [ ! -x "$HOOK_LINK" ]; then
+  echo "⛔ Hook exists but is not executable — run: chmod +x .git/hooks/post-commit"
+  ISSUES=$((ISSUES + 1))
+else
+  if grep -q "post-commit hook v2" "$HOOK_LINK" 2>/dev/null; then
+    echo "✅ Hook installed (v2)"
+  else
+    echo "⚠️  Hook is outdated — run /project-brain in Claude Code to upgrade"
+    WARNINGS=$((WARNINGS + 1))
+  fi
+fi
+
+# 2. claude CLI check
+if ! command -v claude >/dev/null 2>&1; then
+  echo "⛔ claude CLI not found on PATH — annotations will be skipped"
+  ISSUES=$((ISSUES + 1))
+else
+  echo "✅ claude CLI available"
+fi
+
+# 3. HOOK_LOG.md freshness
+if [ ! -f "$BRAIN_DIR/HOOK_LOG.md" ]; then
+  echo "⚠️  HOOK_LOG.md not found — brain not yet initialised"
+  WARNINGS=$((WARNINGS + 1))
+else
+  if find "$BRAIN_DIR/HOOK_LOG.md" -mtime -7 2>/dev/null | grep -q .; then
+    LAST_MOD=$(date -r "$BRAIN_DIR/HOOK_LOG.md" '+%Y-%m-%d' 2>/dev/null)
+    [ -z "$LAST_MOD" ] && LAST_MOD=$(stat -c '%y' "$BRAIN_DIR/HOOK_LOG.md" 2>/dev/null | cut -d' ' -f1)
+    echo "✅ HOOK_LOG.md updated recently (${LAST_MOD:-recently})"
+  else
+    echo "⚠️  HOOK_LOG.md hasn't been updated in 7+ days — is the hook firing?"
+    WARNINGS=$((WARNINGS + 1))
+  fi
+fi
+
+# 4. Rollup check
+if [ ! -f "$BRAIN_DIR/BRAIN.md" ]; then
+  echo "⚠️  BRAIN.md not found"
+  WARNINGS=$((WARNINGS + 1))
+elif ! grep -q "=== v" "$BRAIN_DIR/HOOK_LOG.md" 2>/dev/null; then
+  echo "⚠️  BRAIN.md has never been rolled up — run 'run the brain rollup' after a few commits"
+  WARNINGS=$((WARNINGS + 1))
+else
+  LAST_ROLLUP=$(grep "=== v" "$BRAIN_DIR/HOOK_LOG.md" | tail -1 | sed 's/=== //' | sed 's/ ===//')
+  echo "✅ Last rollup: $LAST_ROLLUP"
+
+  # Count annotations since last rollup
+  SINCE=$(awk '
+    /=== v.*RELEASED/ { last_rollup = NR }
+    /^\[20/ { count++ }
+    END { if (last_rollup) { print count - count_before } else { print count } }
+  ' "$BRAIN_DIR/HOOK_LOG.md" 2>/dev/null || echo 0)
+
+  # Simpler count: lines starting with "---" since last version marker
+  SINCE=$(awk '/=== v.*RELEASED/{n=0} /^\[20/{n++} END{print n}' "$BRAIN_DIR/HOOK_LOG.md" 2>/dev/null || echo 0)
+
+  if [ "$SINCE" -gt 50 ] 2>/dev/null; then
+    echo "⚠️  $SINCE commits since last rollup — consider running 'run the brain rollup'"
+    WARNINGS=$((WARNINGS + 1))
+  else
+    echo "   $SINCE commit(s) since last rollup"
+  fi
+fi
+
+# 5. Orphaned lock and pending files
+if [ -d "$LOCKDIR" ]; then
+  if find "$LOCKDIR" -maxdepth 0 -mmin +1 2>/dev/null | grep -q .; then
+    echo "⚠️  Stale lock found — cleaning up"
+    rmdir "$LOCKDIR" 2>/dev/null && echo "   Lock removed"
+  else
+    echo "⚠️  Lock is currently held (annotation may be in progress)"
+    WARNINGS=$((WARNINGS + 1))
+  fi
+fi
+
+PENDING_FILES=$(find "$BRAIN_DIR" -maxdepth 1 -name ".pending_*" 2>/dev/null)
+if [ -n "$PENDING_FILES" ]; then
+  COUNT=$(echo "$PENDING_FILES" | wc -l | tr -d ' ')
+  echo "⚠️  $COUNT pending annotation(s) found"
+  echo "   Run: .brain-hook/brain-status.sh --recover"
+  WARNINGS=$((WARNINGS + 1))
+fi
+
+# 6. Recovery mode
+if [ "$1" = "--recover" ] && [ -n "$PENDING_FILES" ]; then
+  echo ""
+  echo "Recovering pending annotations..."
+  until mkdir "$LOCKDIR" 2>/dev/null; do sleep 0.2; done
+  for f in $(echo "$PENDING_FILES" | sort); do
+    cat "$f" >> "$BRAIN_DIR/HOOK_LOG.md"
+    rm -f "$f"
+    echo "  ✅ Recovered $(basename "$f")"
+  done
+  rmdir "$LOCKDIR"
+  echo "Recovery complete."
+fi
+
+# Summary
+echo "───────────────────────"
+if [ $ISSUES -eq 0 ] && [ $WARNINGS -eq 0 ]; then
+  echo "✅ Brain healthy"
+elif [ $ISSUES -gt 0 ]; then
+  echo "⛔ $ISSUES issue(s), $WARNINGS warning(s) — fix issues before starting"
+else
+  echo "⚠️  $WARNINGS warning(s) — brain functional but attention needed"
+fi
+```
+
+---
+
+## `install-brain.sh`
+
+Lives at the repo root. Committed. Run after cloning to wire up the hook symlinks.
+
+```bash
+#!/bin/bash
+
+# Project Brain — install script
+# Run this after cloning to wire the git hook symlinks.
+# Usage: ./install-brain.sh
+
+set -e
+
+REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
+if [ -z "$REPO_ROOT" ]; then
+  echo "⛔ Not inside a git repo. Run git init first."
+  exit 1
+fi
+
+HOOKS_DIR="$REPO_ROOT/.git/hooks"
+SOURCE_DIR="$REPO_ROOT/.brain-hook"
+
+if [ ! -d "$SOURCE_DIR" ]; then
+  echo "⛔ .brain-hook/ not found. Has the brain been set up?"
+  echo "   Open Claude Code in this project and run /project-brain"
+  exit 1
+fi
+
+echo "Installing Project Brain hooks..."
+
+# post-commit
+ln -sf "../../.brain-hook/post-commit" "$HOOKS_DIR/post-commit"
+chmod +x "$SOURCE_DIR/post-commit"
+echo "  ✅ post-commit → .brain-hook/post-commit"
+
+# pre-push
+ln -sf "../../.brain-hook/pre-push" "$HOOKS_DIR/pre-push"
+chmod +x "$SOURCE_DIR/pre-push"
+echo "  ✅ pre-push    → .brain-hook/pre-push"
+
+# brain-status
+chmod +x "$SOURCE_DIR/brain-status.sh"
+echo "  ✅ brain-status.sh ready"
+
+echo ""
+
+# Health check
+if ! command -v claude >/dev/null 2>&1; then
+  echo "⚠️  claude CLI not found on PATH — annotations will be skipped until it's installed"
+  echo "   Install Claude Code: https://claude.ai/code"
+else
+  CLAUDE_VER=$(claude --version 2>&1 | head -1)
+  echo "✅ claude CLI found: $CLAUDE_VER"
+fi
+
+echo ""
+echo "✅ Brain installed. Your next commit will be annotated automatically."
+echo "   Check brain health anytime: .brain-hook/brain-status.sh"
+```
+
+---
+
+**Note on `{{CLAUDE_VERSION}}`:** When writing `.brain-hook/post-commit`, run `claude --version` and inject the output into the hook header so there's a reference point if `--bare` behaviour changes in future releases.
