@@ -1,12 +1,19 @@
-# Secret scan on every pull request: fails if any commit the PR adds contains a
-# password, API key or token. Every commit is checked, not just the final files,
-# so a key that was committed and then "removed" in a later commit still fails.
-# A manual run (Actions tab → Run workflow) scans the whole git history instead.
+# Secret scan: fails if a commit contains a password, API key or token.
+# Every commit is checked, not just the final files, so a key that was committed
+# and then "removed" in a later commit still fails.
+#
+# This repo does not require pull requests, so the scan runs on every push to
+# main as well as on pull requests. On a push it cannot stop the commit
+# landing: a failed run (GitHub emails you) means a secret is now in the repo and
+# must be rotated. A manual run (Actions tab → Run workflow) scans the whole git
+# history instead.
 # Same pinned gitleaks as linnworks-mcp and the Skatewarehouse theme repo.
 
 name: Secret scan
 
 on:
+  push:
+    branches: [main]
   pull_request:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
@@ -15,7 +22,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: secret-scan-${{ github.event.pull_request.number || github.ref }}
+  # One group per PR; per commit on a push, so a later push never cancels the
+  # scan of an earlier one.
+  group: secret-scan-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 env:
@@ -48,13 +57,21 @@ jobs:
 
       - name: Scan for leaked secrets
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
         run: |
           set -euo pipefail
           args=(git --redact --verbose --no-banner --exit-code 1)
-          if [ -n "${BASE_SHA:-}" ]; then
+          if [ -n "${PR_BASE:-}" ]; then
             # Only the commits this PR introduces.
-            args+=(--log-opts="${BASE_SHA}..${HEAD_SHA}")
+            args+=(--log-opts="${PR_BASE}..${PR_HEAD}")
+          elif [ "$GITHUB_EVENT_NAME" = "push" ] && [ -n "${PUSH_BEFORE:-}" ] \
+              && ! [[ "$PUSH_BEFORE" =~ ^0+$ ]] \
+              && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            # Only the commits this push added.
+            args+=(--log-opts="${PUSH_BEFORE}..${PUSH_AFTER}")
           fi
+          # Otherwise (manual run, or no usable start point): the whole history.
           gitleaks "${args[@]}" .
